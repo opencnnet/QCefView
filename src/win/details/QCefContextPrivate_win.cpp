@@ -27,6 +27,14 @@
 
 namespace {
 /// <summary>
+/// Windows 10 Threshold 1 (build 10240) is the oldest Windows build supported
+/// by Chromium 110 and later. Newer Chromium releases may need more Windows
+/// APIs than such an old build provides; those cases are caught by the loader
+/// probe and the exact build is reported in the initialization diagnostics.
+/// </summary>
+constexpr DWORD kMinimumSupportedWindowsBuild = 10240;
+
+/// <summary>
 /// The layout of RTL_OSVERSIONINFOW, declared locally to avoid including
 /// winternl.h which conflicts with a number of other Windows headers.
 /// </summary>
@@ -41,47 +49,96 @@ struct OsVersionInfo
 };
 
 /// <summary>
-/// Checks whether the current Windows version is able to run the bundled CEF runtime.
+/// Reads the real Windows version. RtlGetVersion is used instead of
+/// GetVersionEx/VersionHelpers because those are affected by the "supportedOS"
+/// entries of the application manifest and may report a wrong version.
 /// </summary>
-/// <returns>True if CEF may be usable; otherwise false</returns>
-/// <remarks>
-/// RtlGetVersion is used instead of GetVersionEx/VersionHelpers because those are
-/// affected by the "supportedOS" entries of the application manifest and may
-/// report a wrong version.
-///
-/// CEF is based on Chromium 110 or later, which dropped support for Windows 7,
-/// Windows 8 and Windows 8.1.
-///
-/// If the version can not be determined, true is returned and the load probe
-/// decides instead.
-/// </remarks>
+/// <param name="osvi">Receives the version information on success</param>
+/// <returns>True if the version was read; otherwise false</returns>
 bool
-isOperatingSystemSupported()
+queryOperatingSystemVersion(OsVersionInfo& osvi)
 {
   using RtlGetVersionFn = LONG(WINAPI*)(OsVersionInfo*);
 
   auto ntdll = ::GetModuleHandleW(L"ntdll.dll");
   if (!ntdll)
-    return true;
+    return false;
 
   auto rtlGetVersion = reinterpret_cast<RtlGetVersionFn>(::GetProcAddress(ntdll, "RtlGetVersion"));
   if (!rtlGetVersion)
-    return true;
+    return false;
 
-  OsVersionInfo osvi = {};
   osvi.dwOSVersionInfoSize = sizeof(osvi);
   if (rtlGetVersion(&osvi) != 0) // STATUS_SUCCESS
-    return true;
+    return false;
 
+  return true;
+}
+
+/// <summary>
+/// Formats the Windows version as major.minor.build for logs and diagnostics.
+/// </summary>
+QString
+formatOperatingSystemVersion(const OsVersionInfo& osvi)
+{
+  return QStringLiteral("%1.%2.%3")
+    .arg(osvi.dwMajorVersion)
+    .arg(osvi.dwMinorVersion)
+    .arg(osvi.dwBuildNumber);
+}
+
+/// <summary>
+/// Checks whether the current Windows build is able to run the bundled CEF
+/// runtime. Chromium 110 dropped Windows 7, Windows 8 and Windows 8.1, so
+/// Windows 10 build 10240 is the lower bound. If the version could not be
+/// determined the load probe decides instead.
+/// </summary>
+bool
+isOperatingSystemSupported(const OsVersionInfo& osvi)
+{
   // Windows 7 = 6.1, Windows 8 = 6.2, Windows 8.1 = 6.3, Windows 10/11 = 10.0
-  return osvi.dwMajorVersion >= 10;
+  if (osvi.dwMajorVersion > 10)
+    return true;
+  if (osvi.dwMajorVersion < 10)
+    return false;
+  return osvi.dwBuildNumber >= kMinimumSupportedWindowsBuild;
+}
+
+/// <summary>
+/// Gets the system description of a Win32 error code without throwing.
+/// </summary>
+QString
+formatWindowsErrorMessage(DWORD errorCode)
+{
+  if (errorCode == 0)
+    return QString();
+
+  LPWSTR buffer = nullptr;
+  const DWORD length = ::FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                                        nullptr,
+                                        errorCode,
+                                        MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+                                        reinterpret_cast<LPWSTR>(&buffer),
+                                        0,
+                                        nullptr);
+
+  QString message;
+  if (length > 0 && buffer)
+    message = QString::fromWCharArray(buffer, static_cast<int>(length));
+  if (buffer)
+    ::LocalFree(buffer);
+
+  message.replace(QStringLiteral("\r"), QStringLiteral(" "));
+  message.replace(QStringLiteral("\n"), QStringLiteral(" "));
+  return message.trimmed();
 }
 
 /// <summary>
 /// Probes whether the CEF runtime can be loaded in the current process.
 /// </summary>
 /// <param name="libCefPath">The full path of libcef.dll</param>
-/// <returns>True if the CEF runtime is usable; otherwise false</returns>
+/// <param name="lastError">Receives GetLastError() when the probe fails</param>
+/// <returns>True if the CEF runtime could be loaded; otherwise false</returns>
 /// <remarks>
 /// Because QCefView delay-loads libcef.dll, a failed load would otherwise raise
 /// a structured exception which terminates the process instead of returning an
@@ -91,8 +148,10 @@ isOperatingSystemSupported()
 /// resolve to this very module.
 /// </remarks>
 bool
-probeCefRuntime(const std::wstring& libCefPath)
+probeCefRuntime(const std::wstring& libCefPath, DWORD& lastError)
 {
+  lastError = 0;
+
   // Suppress the loader's hard error message box. Without this a failed load
   // pops up a modal dialog naming the missing entry point before LoadLibraryExW
   // ever returns NULL.
@@ -100,12 +159,11 @@ probeCefRuntime(const std::wstring& libCefPath)
   ::SetThreadErrorMode(SEM_FAILCRITICALERRORS, &previousErrorMode);
 
   HMODULE handle = ::LoadLibraryExW(libCefPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-  DWORD lastError = ::GetLastError();
 
   if (!handle) {
     // Keep the suppressed error mode, a later load attempt must not be able to
     // bring up the loader's hard error dialog either.
-    qWarning() << "Failed to load libcef.dll from" << QString::fromStdWString(libCefPath) << "error:" << lastError;
+    lastError = ::GetLastError();
     return false;
   }
 
@@ -118,6 +176,54 @@ probeCefRuntime(const std::wstring& libCefPath)
 bool
 QCefContextPrivate::initializeCef(const QCefConfig* config)
 {
+  auto& diagnostics = cefInitializationDiagnostics_;
+
+  OsVersionInfo osvi = {};
+  const bool osVersionKnown = queryOperatingSystemVersion(osvi);
+  diagnostics.osVersion = osVersionKnown ? formatOperatingSystemVersion(osvi) : QStringLiteral("unknown");
+
+  std::vector<wchar_t> modPath(MAX_PATH * 4);
+  const DWORD modulePathLength = ::GetModuleFileNameW(nullptr, modPath.data(), static_cast<DWORD>(modPath.size()));
+  if (modulePathLength == 0 || modulePathLength >= modPath.size()) {
+    DWORD errorCode = ::GetLastError();
+    if (errorCode == 0)
+      errorCode = ERROR_INSUFFICIENT_BUFFER;
+    diagnostics.error = QCefContext::InitializationError::RuntimeLoadFailed;
+    diagnostics.failedStage = QCefContext::InitializationStage::RuntimePathResolution;
+    diagnostics.win32ErrorCode = static_cast<quint32>(errorCode);
+    diagnostics.win32ErrorMessage = formatWindowsErrorMessage(errorCode);
+    return false;
+  }
+
+  if (!::PathRemoveFileSpecW(modPath.data())) {
+    DWORD errorCode = ::GetLastError();
+    if (errorCode == 0)
+      errorCode = ERROR_BAD_PATHNAME;
+    diagnostics.error = QCefContext::InitializationError::RuntimeLoadFailed;
+    diagnostics.failedStage = QCefContext::InitializationStage::RuntimePathResolution;
+    diagnostics.win32ErrorCode = static_cast<quint32>(errorCode);
+    diagnostics.win32ErrorMessage = formatWindowsErrorMessage(errorCode);
+    return false;
+  }
+
+  // The CEF runtime files are either deployed next to the application binaries
+  // or into a subdirectory of it, see CEF_RUNTIME_IN_SUBDIR. Append the
+  // subdirectory so that everything below works on the directory which actually
+  // contains libcef.dll.
+  const std::wstring cefRuntimeSubDir = QString::fromUtf8(QCEFVIEW_CEF_RUNTIME_SUBDIR).toStdWString();
+  if (!cefRuntimeSubDir.empty() && !::PathCombineW(modPath.data(), modPath.data(), cefRuntimeSubDir.c_str())) {
+    diagnostics.error = QCefContext::InitializationError::RuntimeLoadFailed;
+    diagnostics.failedStage = QCefContext::InitializationStage::RuntimePathResolution;
+    diagnostics.win32ErrorCode = static_cast<quint32>(ERROR_INVALID_PARAMETER);
+    diagnostics.win32ErrorMessage = formatWindowsErrorMessage(ERROR_INVALID_PARAMETER);
+    return false;
+  }
+
+  diagnostics.runtimeDirectory = QString::fromWCharArray(modPath.data());
+
+  const std::wstring libCefPath = std::wstring(modPath.data()) + L"\\libcef.dll";
+  diagnostics.libCefPath = QString::fromStdWString(libCefPath);
+
   // Refuse to continue on systems which can not run the bundled CEF runtime.
   // This has to happen before libcef.dll is touched at all.
   //
@@ -128,22 +234,11 @@ QCefContextPrivate::initializeCef(const QCefConfig* config)
   // entry point DiscardVirtualMemory could not be located in the dynamic link
   // library KERNEL32.dll"), and that dialog is shown even though the failed load
   // itself is handled by the caller.
-  if (!isOperatingSystemSupported()) {
-    cefInitializationError_ = QCefContext::InitializationError::OperatingSystemUnsupported;
+  if (osVersionKnown && !isOperatingSystemSupported(osvi)) {
+    diagnostics.error = QCefContext::InitializationError::OperatingSystemUnsupported;
+    diagnostics.failedStage = QCefContext::InitializationStage::OperatingSystemCheck;
     return false;
   }
-
-  std::vector<wchar_t> modPath(MAX_PATH * 4);
-  ::GetModuleFileNameW(nullptr, modPath.data(), static_cast<DWORD>(modPath.size()));
-  ::PathRemoveFileSpecW(modPath.data());
-
-  // The CEF runtime files are either deployed next to the application binaries
-  // or into a subdirectory of it, see CEF_RUNTIME_IN_SUBDIR. Append the
-  // subdirectory so that everything below works on the directory which actually
-  // contains libcef.dll.
-  const std::wstring cefRuntimeSubDir = QString::fromUtf8(QCEFVIEW_CEF_RUNTIME_SUBDIR).toStdWString();
-  if (!cefRuntimeSubDir.empty())
-    ::PathCombineW(modPath.data(), modPath.data(), cefRuntimeSubDir.c_str());
 
   ::SetDllDirectoryW(modPath.data());
 
@@ -151,13 +246,13 @@ QCefContextPrivate::initializeCef(const QCefConfig* config)
   // only covers the systems we know about, this covers everything else. A
   // delay-load failure would terminate the process instead of reporting the
   // failure.
-  {
-    std::wstring libCefPath(modPath.data());
-    libCefPath += L"\\libcef.dll";
-    if (!probeCefRuntime(libCefPath)) {
-      cefInitializationError_ = QCefContext::InitializationError::RuntimeLoadFailed;
-      return false;
-    }
+  DWORD loadError = 0;
+  if (!probeCefRuntime(libCefPath, loadError)) {
+    diagnostics.error = QCefContext::InitializationError::RuntimeLoadFailed;
+    diagnostics.failedStage = QCefContext::InitializationStage::RuntimeProbe;
+    diagnostics.win32ErrorCode = static_cast<quint32>(loadError);
+    diagnostics.win32ErrorMessage = formatWindowsErrorMessage(loadError);
+    return false;
   }
 
 #if CEF_VERSION_MAJOR < 112
@@ -225,8 +320,8 @@ QCefContextPrivate::initializeCef(const QCefConfig* config)
 
   CefMainArgs main_args(::GetModuleHandle(nullptr));
   if (!CefInitialize(main_args, cef_settings, app, sandboxInfo)) {
-    cefInitializationError_ = QCefContext::InitializationError::RuntimeInitializationFailed;
-    qWarning() << "Failed to initialize the CEF runtime";
+    diagnostics.error = QCefContext::InitializationError::RuntimeInitializationFailed;
+    diagnostics.failedStage = QCefContext::InitializationStage::RuntimeInitialization;
     return false;
   }
 

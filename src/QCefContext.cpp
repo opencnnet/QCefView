@@ -112,6 +112,20 @@ QCefContext::cefInitializationError() const
   return d->cefInitializationError();
 }
 
+QCefContext::InitializationDiagnostics
+QCefContext::cefInitializationDiagnostics() const
+{
+  Q_D(const QCefContext);
+  return d->cefInitializationDiagnostics();
+}
+
+QString
+QCefContext::cefInitializationDiagnosticsString() const
+{
+  Q_D(const QCefContext);
+  return d->cefInitializationDiagnosticsString();
+}
+
 bool
 QCefContext::init(const QCefConfig* config)
 {

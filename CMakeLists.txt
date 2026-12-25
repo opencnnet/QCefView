@@ -43,7 +43,7 @@ option(USE_WIN_DCOMPOSITION
 )
 option(CEF_RUNTIME_IN_SUBDIR
   "Deploy the CEF runtime files (libcef, the helper processes and the CEF resources) into a subdirectory of the application binary directory instead of putting them next to the application binaries (Windows and macOS)"
-  ON
+  OFF
 )
 set(CEF_RUNTIME_SUBDIR
   "CefView"

@@ -212,8 +212,8 @@ Here's a detailed overview of the available CMake configuration options:
 
 *   **Description:**  Deploys the CEF runtime files (`libcef`/`Chromium Embedded Framework`, the helper processes and the CEF resources such as `locales`, `resources.pak` and `icudtl.dat`) into a subdirectory of the application binary directory instead of putting them next to the application binaries.
 *   **Values:** `ON` (enable) or `OFF` (disable).
-*   **Default:** `ON`
-*   **Usage:**  Keep it enabled (the default) to keep the application directory clean, this is the layout QCefView has always used.  Disable it if you need all the CEF files to sit directly next to your executable, for example because a deployment tool or a packaging script expects a flat directory.
+*   **Default:** `OFF`
+*   **Usage:**  Keep it disabled (the default) so that the CEF runtime files are deployed directly next to the application executable.  Enable it only when a deployment explicitly requires a dedicated subdirectory for the CEF runtime files.
 
     *   `ON` (Windows): `<app dir>/CefView/libcef.dll`, `<app dir>/CefView/CefViewWing.exe`, ...
     *   `OFF` (Windows): `<app dir>/libcef.dll`, `<app dir>/CefViewWing.exe`, ...
@@ -231,4 +231,3 @@ Here's a detailed overview of the available CMake configuration options:
 *   **Values:**  A directory name, must not contain a path separator.
 *   **Default:** `CefView`
 *   **Usage:**  Set this option if you need a different folder name than `CefView`.  It is only used when `CEF_RUNTIME_IN_SUBDIR` is `ON`.
-

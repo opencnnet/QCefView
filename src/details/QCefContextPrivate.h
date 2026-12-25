@@ -81,10 +81,11 @@ private:
   bool cefAvailable_ = false;
 
   /// <summary>
-  /// The reason why the CEF runtime is not available, stays None when the
-  /// runtime has been initialized successfully
+  /// The failure stage, searched path, Win32 error and message of the last
+  /// initialization attempt. error stays None when the runtime has been
+  /// initialized successfully.
   /// </summary>
-  QCefContext::InitializationError cefInitializationError_ = QCefContext::InitializationError::None;
+  QCefContext::InitializationDiagnostics cefInitializationDiagnostics_;
 
 public:
   /// <summary>
@@ -116,13 +117,33 @@ public:
   QCefContext::InitializationError cefInitializationError() const;
 
   /// <summary>
-  /// Gets the text which the QCefView instances paint when the CEF runtime is
-  /// not available
+  /// Gets the structured diagnostics of the last initialization attempt
+  /// </summary>
+  /// <returns>The diagnostics</returns>
+  QCefContext::InitializationDiagnostics cefInitializationDiagnostics() const;
+
+  /// <summary>
+  /// Formats the structured diagnostics as a single key=value log line
+  /// </summary>
+  /// <returns>The diagnostic log line</returns>
+  QString cefInitializationDiagnosticsString() const;
+
+  /// <summary>
+  /// Gets the short text which summarizes why the CEF runtime is unavailable
   /// </summary>
   /// <returns>
   /// The message set by the host application when the operating system is not
-  /// supported, a generic message for any other failure
+  /// supported, a short message for any other failure
   /// </returns>
+  QString initializationErrorSummary() const;
+
+  /// <summary>
+  /// Gets the text which the QCefView instances paint when the CEF runtime is
+  /// not available. Runtime load and initialization failures display the full
+  /// structured diagnostics; an unsupported operating system displays the
+  /// message configured by the host application.
+  /// </summary>
+  /// <returns>The placeholder text</returns>
   QString unsupportedPlaceholderMessage() const;
 
   /// <summary>

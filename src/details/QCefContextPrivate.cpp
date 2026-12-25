@@ -2,6 +2,8 @@
 
 #pragma region qt_headers
 #include <QDebug>
+#include <QMetaEnum>
+#include <QStringList>
 #include <QThread>
 #pragma endregion
 
@@ -17,6 +19,30 @@
 #include "QCefViewPrivate.h"
 
 const int64_t kCefWorkerIntervalMs = (1000 / 60); // 60 fps
+
+namespace {
+QString
+initializationErrorKey(QCefContext::InitializationError error)
+{
+  const auto metaEnum = QMetaEnum::fromType<QCefContext::InitializationError>();
+  const char* key = metaEnum.valueToKey(static_cast<int>(error));
+  return key ? QString::fromLatin1(key) : QString::number(static_cast<int>(error));
+}
+
+QString
+initializationStageKey(QCefContext::InitializationStage stage)
+{
+  const auto metaEnum = QMetaEnum::fromType<QCefContext::InitializationStage>();
+  const char* key = metaEnum.valueToKey(static_cast<int>(stage));
+  return key ? QString::fromLatin1(key) : QString::number(static_cast<int>(stage));
+}
+
+QString
+quotedDiagnosticValue(const QString& value)
+{
+  return QStringLiteral("\"%1\"").arg(value);
+}
+} // namespace
 
 QCefContextPrivate::QCefContextPrivate(QCoreApplication* app, int argc, char** argv)
   : argc_(argc)
@@ -49,18 +75,76 @@ QCefContextPrivate::isCefAvailable() const
 QCefContext::InitializationError
 QCefContextPrivate::cefInitializationError() const
 {
-  return cefInitializationError_;
+  return cefInitializationDiagnostics_.error;
+}
+
+QCefContext::InitializationDiagnostics
+QCefContextPrivate::cefInitializationDiagnostics() const
+{
+  return cefInitializationDiagnostics_;
+}
+
+QString
+QCefContextPrivate::cefInitializationDiagnosticsString() const
+{
+  const auto& diagnostics = cefInitializationDiagnostics_;
+  QStringList fields;
+  fields << QStringLiteral("error=%1").arg(initializationErrorKey(diagnostics.error));
+  fields << QStringLiteral("stage=%1").arg(initializationStageKey(diagnostics.failedStage));
+
+  if (!diagnostics.runtimeDirectory.isEmpty())
+    fields << QStringLiteral("runtimeDirectory=%1").arg(quotedDiagnosticValue(diagnostics.runtimeDirectory));
+  if (!diagnostics.libCefPath.isEmpty())
+    fields << QStringLiteral("libCefPath=%1").arg(quotedDiagnosticValue(diagnostics.libCefPath));
+  if (!diagnostics.osVersion.isEmpty())
+    fields << QStringLiteral("osVersion=%1").arg(quotedDiagnosticValue(diagnostics.osVersion));
+
+  if (diagnostics.win32ErrorCode != 0 ||
+      diagnostics.failedStage == QCefContext::InitializationStage::RuntimeProbe) {
+    fields << QStringLiteral("win32Error=%1").arg(diagnostics.win32ErrorCode);
+    if (!diagnostics.win32ErrorMessage.isEmpty())
+      fields << QStringLiteral("win32ErrorMessage=%1").arg(quotedDiagnosticValue(diagnostics.win32ErrorMessage));
+  }
+
+  if (!diagnostics.message.isEmpty())
+    fields << QStringLiteral("message=%1").arg(quotedDiagnosticValue(diagnostics.message));
+
+  return fields.join(QLatin1Char(' '));
+}
+
+QString
+QCefContextPrivate::initializationErrorSummary() const
+{
+  switch (cefInitializationDiagnostics_.error) {
+    case QCefContext::InitializationError::None:
+      return QString();
+    case QCefContext::InitializationError::OperatingSystemUnsupported:
+      return config_ ? config_->unsupportedMessage() : QString();
+    case QCefContext::InitializationError::RuntimeLoadFailed:
+      return QStringLiteral("The CEF runtime library could not be loaded");
+    case QCefContext::InitializationError::RuntimeInitializationFailed:
+      return QStringLiteral("The CEF runtime library was loaded but could not be initialized");
+  }
+
+  return QStringLiteral("The CEF runtime is not available");
 }
 
 QString
 QCefContextPrivate::unsupportedPlaceholderMessage() const
 {
   // The message configured by the host application describes the case of an
-  // unsupported operating system, it applies to that case only. Any other
-  // failure (for example the CEF binaries can not be loaded) shows a generic
-  // message.
-  if (cefInitializationError_ == QCefContext::InitializationError::OperatingSystemUnsupported) {
-    return config_ ? config_->unsupportedMessage() : QString();
+  // unsupported operating system, it applies to that case only. For runtime
+  // failures paint the same structured diagnostics which are written to the
+  // log into the QCefView widget itself, so that they can be read without a
+  // debugger or a Qt message handler.
+  switch (cefInitializationDiagnostics_.error) {
+    case QCefContext::InitializationError::None:
+      return QString();
+    case QCefContext::InitializationError::OperatingSystemUnsupported:
+      return config_ ? config_->unsupportedMessage() : QString();
+    case QCefContext::InitializationError::RuntimeLoadFailed:
+    case QCefContext::InitializationError::RuntimeInitializationFailed:
+      return cefInitializationDiagnosticsString();
   }
 
   return QStringLiteral("The CEF runtime is not available");
@@ -70,6 +154,7 @@ bool
 QCefContextPrivate::initialize(const QCefConfig* config)
 {
   config_ = config;
+  cefInitializationDiagnostics_ = QCefContext::InitializationDiagnostics{};
 
   // initialize CEF
   cefAvailable_ = initializeCef(config);
@@ -78,12 +163,16 @@ QCefContextPrivate::initialize(const QCefConfig* config)
     // 7/8/8.1 or a missing/incompatible CEF deployment). This is not fatal,
     // the QCefView instances will display an unsupported placeholder instead
     // of web content.
-    if (cefInitializationError_ == QCefContext::InitializationError::None) {
+    if (cefInitializationDiagnostics_.error == QCefContext::InitializationError::None) {
       // the platform implementation did not report a reason
-      cefInitializationError_ = QCefContext::InitializationError::RuntimeInitializationFailed;
+      cefInitializationDiagnostics_.error = QCefContext::InitializationError::RuntimeInitializationFailed;
+      cefInitializationDiagnostics_.failedStage = QCefContext::InitializationStage::RuntimeInitialization;
     }
 
-    qWarning() << "Failed to initialize CEF, QCefView will run in unsupported mode:" << cefInitializationError_;
+    cefInitializationDiagnostics_.message = initializationErrorSummary();
+
+    qWarning().noquote() << "Failed to initialize CEF, QCefView will run in unsupported mode:"
+                         << cefInitializationDiagnosticsString();
     return false;
   }
 
